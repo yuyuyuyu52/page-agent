@@ -137,88 +137,93 @@ export async function inputTextElement(element: HTMLElement, text: string) {
 	await clickElement(element)
 
 	if (isContentEditable) {
-		// Contenteditable support (partial)
+		// Contenteditable support
 		// Not supported:
-		// - Monaco/CodeMirror: Require direct JS instance access. No universal way to obtain.
-		// - Draft.js: Not responsive to synthetic/execCommand/Range/DataTransfer. Unmaintained.
+		// - Monaco/CodeMirror: Require direct JS instance access.
 		//
-		// Strategy: Try Plan A (synthetic events) first, then verify and fall back
-		// to Plan B (execCommand) if the text wasn't actually inserted.
-		//
-		// Plan A: Dispatch synthetic events
-		// Works: React contenteditable, Quill.
-		// Fails: Slate.js, some contenteditable editors that ignore synthetic events.
-		// Sequence: beforeinput -> mutation -> input -> change -> blur
+		// Strategy order:
+		// 1. execCommand('insertText') — browser-native pipeline. Works with
+		//    Draft.js, Slate, and most framework editors. IMPORTANT: do NOT call
+		//    execCommand('delete') before this — it crashes Draft.js.
+		// 2. Synthetic beforeinput + direct DOM — fallback for simple editors.
+		// 3. Clipboard paste simulation — broad editor compatibility.
 
-		// Dispatch beforeinput + mutation + input for clearing
-		if (
-			element.dispatchEvent(
-				new InputEvent('beforeinput', {
-					bubbles: true,
-					cancelable: true,
-					inputType: 'deleteContent',
-				})
-			)
-		) {
-			element.innerText = ''
-			element.dispatchEvent(
-				new InputEvent('input', {
-					bubbles: true,
-					inputType: 'deleteContent',
-				})
-			)
+		const doc = element.ownerDocument
+		const win = doc.defaultView || window
+		const selection = win.getSelection()
+
+		// --- Plan A: execCommand('insertText') without delete ---
+		// Select all so insertText replaces existing content.
+		// Do NOT use execCommand('delete') ��� it crashes Draft.js.
+		element.focus()
+		if (selection) {
+			const range = doc.createRange()
+			range.selectNodeContents(element)
+			selection.removeAllRanges()
+			selection.addRange(range)
 		}
+		// eslint-disable-next-line @typescript-eslint/no-deprecated
+		doc.execCommand('insertText', false, text)
 
-		// Dispatch beforeinput + mutation + input for insertion (important for React apps)
-		if (
-			element.dispatchEvent(
-				new InputEvent('beforeinput', {
-					bubbles: true,
-					cancelable: true,
-					inputType: 'insertText',
-					data: text,
-				})
-			)
-		) {
-			element.innerText = text
-			element.dispatchEvent(
-				new InputEvent('input', {
-					bubbles: true,
-					inputType: 'insertText',
-					data: text,
-				})
-			)
-		}
-
-		// Verify Plan A worked by checking if the text was actually inserted
+		await waitFor(0.1)
 		const planASucceeded = element.innerText.trim() === text.trim()
 
 		if (!planASucceeded) {
-			// Plan B: execCommand fallback (deprecated but widely supported)
-			// Works: Quill, Slate.js, react contenteditable components.
-			// This approach integrates with the browser's undo stack and is handled
-			// natively by most rich-text editors.
-			element.focus()
+			// --- Plan B: Synthetic beforeinput + direct DOM mutation ---
+			if (selection) {
+				const range = doc.createRange()
+				range.selectNodeContents(element)
+				selection.removeAllRanges()
+				selection.addRange(range)
+			}
 
-			// Select all existing content and delete it
-			const doc = element.ownerDocument
-			const selection = (doc.defaultView || window).getSelection()
-			const range = doc.createRange()
-			range.selectNodeContents(element)
-			selection?.removeAllRanges()
-			selection?.addRange(range)
+			const intercepted = !element.dispatchEvent(
+				new InputEvent('beforeinput', {
+					bubbles: true,
+					cancelable: true,
+					inputType: 'insertText',
+					data: text,
+				})
+			)
 
-			// eslint-disable-next-line @typescript-eslint/no-deprecated
-			doc.execCommand('delete', false)
-			// eslint-disable-next-line @typescript-eslint/no-deprecated
-			doc.execCommand('insertText', false, text)
+			if (!intercepted) {
+				element.innerText = text
+			}
+
+			element.dispatchEvent(
+				new InputEvent('input', {
+					bubbles: true,
+					inputType: 'insertText',
+					data: text,
+				})
+			)
+
+			await waitFor(0.1)
+			const planBSucceeded = element.innerText.trim() === text.trim()
+
+			if (!planBSucceeded) {
+				// --- Plan C: Clipboard paste simulation ---
+				element.focus()
+				if (selection) {
+					const range = doc.createRange()
+					range.selectNodeContents(element)
+					selection.removeAllRanges()
+					selection.addRange(range)
+				}
+
+				const dt = new DataTransfer()
+				dt.setData('text/plain', text)
+				element.dispatchEvent(
+					new ClipboardEvent('paste', {
+						bubbles: true,
+						cancelable: true,
+						clipboardData: dt,
+					})
+				)
+			}
 		}
 
-		// Dispatch change event (for good measure)
 		element.dispatchEvent(new Event('change', { bubbles: true }))
-
-		// Trigger blur for validation
-		element.blur()
 	} else {
 		getNativeValueSetter(element as HTMLInputElement | HTMLTextAreaElement).call(element, text)
 	}
@@ -228,9 +233,15 @@ export async function inputTextElement(element: HTMLElement, text: string) {
 		element.dispatchEvent(new Event('input', { bubbles: true }))
 	}
 
-	await waitFor(0.1)
+	// Contenteditable: wait longer for framework state cascades
+	// (e.g., Draft.js EditorState → React parent re-render → button enabled)
+	await waitFor(isContentEditable ? 1.0 : 0.1)
 
-	blurLastClickedElement()
+	// Skip blur for contenteditable — framework editors (Draft.js) deactivate
+	// buttons on blur. The next clickElement() call will handle it.
+	if (!isContentEditable) {
+		blurLastClickedElement()
+	}
 }
 
 /**

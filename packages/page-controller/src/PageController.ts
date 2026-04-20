@@ -176,9 +176,18 @@ export class PageController extends EventTarget {
 
 		this.lastTimeUpdate = Date.now()
 
-		// Temporarily bypass mask to allow DOM extraction
+		// Hide mask during DOM extraction so elementFromPoint sees real page
+		// elements. Using display:none instead of pointer-events:none because
+		// third-party children (ai-motion) may set explicit pointer-events:auto.
+		// Look up by DOM id as a fallback — this.mask may be null if the mask
+		// was created by an external caller (e.g. extension storage-polling loop)
+		// before the PageController's own initMask() resolved.
 		if (this.mask) {
-			this.mask.wrapper.style.pointerEvents = 'none'
+			this.mask.wrapper.style.display = 'none'
+		}
+		const maskEl = !this.mask ? document.getElementById('page-agent-runtime_simulator-mask') : null
+		if (maskEl) {
+			maskEl.style.display = 'none'
 		}
 
 		dom.cleanUpHighlights()
@@ -208,9 +217,12 @@ export class PageController extends EventTarget {
 		// Mark as indexed - now element actions are allowed
 		this.isIndexed = true
 
-		// Restore mask blocking
+		// Restore mask visibility
 		if (this.mask) {
-			this.mask.wrapper.style.pointerEvents = 'auto'
+			this.mask.wrapper.style.display = ''
+		}
+		if (maskEl) {
+			maskEl.style.display = ''
 		}
 
 		this.dispatchEvent(new Event('afterUpdate'))
